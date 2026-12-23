@@ -1,4 +1,4 @@
-# Classical Image Stitching & Panorama Studio (v1.4)
+# Classical Image Stitching & Panorama Studio (v1.5)
 
 A strictly classical, university-level Image Processing panorama stitching engine implemented in Python.
 
@@ -81,7 +81,7 @@ python main.py --input_dir data/raw --output data/output/panorama.jpg --feature 
 | Path | Role |
 | :--- | :--- |
 | `main.py` | Headless CLI entry point for batch stitching, ablation comparisons, and evaluation. |
-| `interactive.py` | Multi-threaded Tkinter studio GUI with gallery filmstrip, zoom/pan viewer, and live export. |
+| `interactive.py` | Redesigned dark studio GUI (`Controls` / `Metrics` / `Guide` tabs, presets, live descriptions, tooltips, exposure gain chart, zoom/pan, HD export). |
 | `src/__init__.py` | Package marker for `src`. |
 | `src/pipeline.py` | Unified v1.4 orchestrator (`StitchConfig`, `prepare_geometry`, `render_from_geometry`). |
 | `src/utils.py` | Natural-order image loading (Unicode-safe), canvas bound calculation, and mask cropping. |
@@ -97,26 +97,28 @@ python main.py --input_dir data/raw --output data/output/panorama.jpg --feature 
 
 ---
 
-## Version History (`classical-ip-upgrades` branch)
+## Version History (integrated into `main`)
 
-`main` remains untouched as the original v1.0 baseline. Iterative classical upgrades live on `classical-ip-upgrades` with version tags:
+All upgrades developed on `classical-ip-upgrades` have been merged into `main`, with version tags preserved for comparison:
 
-| Tag / Branch | Summary |
+| Tag / Commit | Summary |
 | :--- | :--- |
-| `main` (`v1.0` baseline) | Initial classical panorama engine and interactive Tkinter studio (untouched). |
+| `10252c8` (`v1.0`) | Initial classical panorama engine and interactive Tkinter studio. |
 | `v1.1` | Core bug fixes, Hartley DLT + adaptive RANSAC, FLANN cross-check, clean nearest-neighbor masks. |
 | `v1.2` | AutoStitch match graph, distractor rejection, MST + Kabsch init, focal self-calibration, sparse LM bundle adjustment, 3D wave correction, sparse ROI warping. |
 | `v1.3` | Linearized global gain compensation, DP & Voronoi seam finding, N-way mask-normalized Laplacian pyramid, exact `O(WH)` max inscribed rect, objective metrics. |
 | `v1.4` | Unified `src/pipeline.py` orchestrator, full CLI & GUI integration, ablation/evaluation workflows, and documentation. |
+| `v1.5` (`main`) | Redesigned dark studio UI with quick presets, live inline descriptions, hover tooltips, exposure gain chart, and `USED`/`DROP` thumbnail badges. |
 
-Jump between drafts at any time with `git checkout`:
+Jump between versions at any time with `git checkout`:
 
 ```bash
-git checkout main      # Original v1.0 baseline
+git checkout 10252c8   # Original v1.0 baseline
 git checkout v1.1      # Core geometry & mask fixes
 git checkout v1.2      # Match graph, BA, wave correction, sparse ROI warp
 git checkout v1.3      # Gain comp, DP seams, N-way pyramid, max-rect, metrics
-git checkout classical-ip-upgrades   # Return to latest v1.4 branch
+git checkout v1.4      # Unified pipeline, CLI & GUI
+git checkout main      # Latest v1.5 integrated release
 ```
 
 ---

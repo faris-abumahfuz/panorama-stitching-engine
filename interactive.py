@@ -6,12 +6,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from main import load_images
 from src.features import extract_and_match_features
 from src.homography import ransac_homography
 from src.warping import project_image, project_points
 from src.blending import multiband_blend, match_exposure
-from src.utils import compute_canvas_bounds, crop_black_borders
+from src.utils import compute_canvas_bounds, crop_black_borders, load_images
 from src.optimizer import level_homographies, find_optimal_parameters
 from src.rectangling import rectify_panorama_edges
 
@@ -52,7 +51,8 @@ def fast_alpha_blend(layers, canvas_size, straighten_edges: bool = False) -> np.
         acc_w += clean_w
         running_mask = np.maximum(running_mask, w_mask)
 
-    out = crop_black_borders(np.clip(acc_img / np.maximum(acc_w, 1e-6), 0, 255).astype(np.uint8))
+    blended = np.clip(acc_img / np.maximum(acc_w, 1e-6), 0, 255).astype(np.uint8)
+    out = crop_black_borders(blended, mask=running_mask)
     return rectify_panorama_edges(out) if straighten_edges else out
 
 
@@ -69,7 +69,7 @@ def fast_multiband_blend(layers, canvas_size, straighten_edges: bool = False) ->
             canvas = w_img.copy()
         canvas_mask = np.maximum(canvas_mask, w_mask)
 
-    out = crop_black_borders(canvas)
+    out = crop_black_borders(canvas, mask=canvas_mask)
     return rectify_panorama_edges(out) if straighten_edges else out
 
 
@@ -87,11 +87,15 @@ def estimate_homographies(
     for i in range(mid - 1, -1, -1):
         raw_src, raw_dst = pair_matches[match_idx]
         match_idx += 1
-        if len(raw_src) < 4:
+        if len(raw_src) < 4 or len(raw_dst) < 4:
             raise ValueError(f"Not enough SIFT matches between selected frame #{i+1} and #{i+2}.")
         src_pts = project_points(raw_src, images[i].shape, focal, shape_mode)
         dst_pts = project_points(raw_dst, images[i + 1].shape, focal, shape_mode)
+        if len(src_pts) < 4 or len(dst_pts) < 4:
+            raise ValueError(f"Not enough valid projected matches between selected frame #{i+1} and #{i+2}.")
         H, inliers = ransac_homography(src_pts, dst_pts, iterations=350, threshold=ransac_thresh)
+        if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) < 1e-10:
+            raise ValueError(f"Invalid homography between selected frame #{i+1} and #{i+2}.")
         homographies[i] = homographies[i + 1] @ H
         kept_inliers += int(np.sum(inliers))
         total_matches += len(inliers)
@@ -99,11 +103,15 @@ def estimate_homographies(
     for i in range(mid + 1, len(images)):
         raw_src, raw_dst = pair_matches[match_idx]
         match_idx += 1
-        if len(raw_src) < 4:
+        if len(raw_src) < 4 or len(raw_dst) < 4:
             raise ValueError(f"Not enough SIFT matches between selected frame #{i+1} and #{i}.")
         src_pts = project_points(raw_src, images[i].shape, focal, shape_mode)
         dst_pts = project_points(raw_dst, images[i - 1].shape, focal, shape_mode)
+        if len(src_pts) < 4 or len(dst_pts) < 4:
+            raise ValueError(f"Not enough valid projected matches between selected frame #{i+1} and #{i}.")
         H, inliers = ransac_homography(src_pts, dst_pts, iterations=350, threshold=ransac_thresh)
+        if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) < 1e-10:
+            raise ValueError(f"Invalid homography between selected frame #{i+1} and #{i}.")
         homographies[i] = homographies[i - 1] @ H
         kept_inliers += int(np.sum(inliers))
         total_matches += len(inliers)
@@ -121,6 +129,12 @@ def scale_homographies(homographies: list[np.ndarray], scale: float) -> list[np.
 
 
 def render_from_homographies(images, homographies: list[np.ndarray], focal_mult: float, shape_mode: int, max_canvas_dim: int = 3200):
+    if len(images) < 2 or len(homographies) != len(images):
+        raise ValueError(f"Expected >=2 images matching homographies (got {len(images)} images, {len(homographies)} Hs).")
+    for idx, H in enumerate(homographies):
+        if H is None or H.shape != (3, 3) or not np.all(np.isfinite(H)) or abs(np.linalg.det(H)) < 1e-10:
+            raise ValueError(f"Invalid homography for frame #{idx + 1} — try a different shape or selection.")
+
     focal = focal_mult * images[0].shape[1]
     warped_pairs = [project_image(img, focal, mode=shape_mode) for img in images]
     imgs = [w[0] for w in warped_pairs]
@@ -143,11 +157,13 @@ def render_from_homographies(images, homographies: list[np.ndarray], focal_mult:
         T_offset = S @ T_offset
         canvas_size = (max(1, int(cw * downscale)), max(1, int(ch * downscale)))
 
+    erode_kernel = np.ones((3, 3), dtype=np.uint8)
     layers = []
     for img, mask, dist, H in zip(imgs, masks, dists, homographies):
         M = T_offset @ H
         w_img = cv2.warpPerspective(img, M, canvas_size)
-        w_mask = cv2.warpPerspective(mask, M, canvas_size)
+        w_mask = cv2.warpPerspective(mask, M, canvas_size, flags=cv2.INTER_NEAREST)
+        w_mask = cv2.erode(w_mask, erode_kernel, iterations=1, borderType=cv2.BORDER_REPLICATE)
         w_dist = np.clip(cv2.warpPerspective(dist, M, canvas_size), 0.0, 1.0)
         w_dist[w_mask == 0] = 0.0
         layers.append((w_img, w_mask, w_dist))
@@ -186,6 +202,7 @@ class PanoramaStudioApp:
         self.applied_params = None
         self.last_homographies = None
         self.last_inlier_stats = None
+        self._last_status_msg = "Ready"
         self.current_bgr = None
         self.tk_img_ref = None
 
@@ -329,8 +346,28 @@ class PanoramaStudioApp:
             relief=tk.FLAT, padx=8, pady=2, cursor="hand2", command=lambda: self._set_selection_preset("all")
         ).pack(side=tk.RIGHT, padx=2)
 
-        strip_frame = tk.Frame(gallery_container, bg="#171820")
-        strip_frame.pack(fill=tk.X)
+        strip_scroll_wrap = tk.Frame(gallery_container, bg="#171820")
+        strip_scroll_wrap.pack(fill=tk.X)
+
+        self.gallery_canvas = tk.Canvas(
+            strip_scroll_wrap, bg="#171820", highlightthickness=0, bd=0, height=90
+        )
+        self.gallery_hscroll = ttk.Scrollbar(
+            strip_scroll_wrap, orient=tk.HORIZONTAL, command=self.gallery_canvas.xview
+        )
+        self.gallery_canvas.configure(xscrollcommand=self.gallery_hscroll.set)
+        self.gallery_canvas.pack(side=tk.TOP, fill=tk.X)
+        self.gallery_hscroll.pack(side=tk.BOTTOM, fill=tk.X)
+
+        strip_frame = tk.Frame(self.gallery_canvas, bg="#171820")
+        self.gallery_canvas.create_window((0, 0), window=strip_frame, anchor="nw")
+        strip_frame.bind(
+            "<Configure>",
+            lambda e: self.gallery_canvas.configure(
+                scrollregion=self.gallery_canvas.bbox("all"),
+                height=max(88, e.height),
+            ),
+        )
 
         for idx, img in enumerate(self.preview_images):
             thumb_img = crop_to_photoimage(img, 96, 62)
@@ -370,6 +407,8 @@ class PanoramaStudioApp:
 
         for widget in (self.viewport, self.lbl_image):
             widget.bind("<MouseWheel>", self._on_mouse_wheel)
+            widget.bind("<Button-4>", self._on_mouse_wheel)
+            widget.bind("<Button-5>", self._on_mouse_wheel)
             widget.bind("<ButtonPress-1>", self._on_drag_start)
             widget.bind("<B1-Motion>", self._on_drag_move)
             widget.bind("<Double-Button-1>", lambda e: self.reset_zoom())
@@ -433,7 +472,12 @@ class PanoramaStudioApp:
     def _on_mouse_wheel(self, event):
         if self.current_bgr is None:
             return
-        factor = 1.25 if event.delta > 0 else (1.0 / 1.25)
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            factor = 1.25
+        elif getattr(event, "num", None) == 5 or getattr(event, "delta", 0) < 0:
+            factor = 1.0 / 1.25
+        else:
+            return
         self.set_zoom(self.zoom_factor * factor)
 
     def _on_drag_start(self, event):
@@ -495,10 +539,12 @@ class PanoramaStudioApp:
             tuple(self.selected_indices),
         )
 
-    def update_ui_state(self):
+    def update_ui_state(self, preserve_status: bool = False):
         s_mode, f_val, u_mb, r_px, lvl, str_edge, sel_tup = self._current_params()
         f_mult = f_val / 100.0
-        a_s, a_f, a_b, a_r, _, _, _ = self.applied_params if self.applied_params else (s_mode, f_val, u_mb, r_px, lvl, str_edge, sel_tup)
+        a_s, a_f, a_b, a_r, a_lvl, a_str, a_sel = (
+            self.applied_params if self.applied_params else (s_mode, f_val, u_mb, r_px, lvl, str_edge, sel_tup)
+        )
 
         shape_descs = {
             0: "Planar (Flat): direct 3x3 homography — keeps straight lines straight.",
@@ -575,12 +621,36 @@ class PanoramaStudioApp:
         if not self.is_busy and self.applied_params is not None:
             dirty = self._current_params() != self.applied_params
             if dirty:
+                changed = []
+                if s_mode != a_s:
+                    changed.append("Shape")
+                if f_val != a_f:
+                    changed.append("Focal" if s_mode != 0 else "Focal (N/A)")
+                if u_mb != a_b:
+                    changed.append("Blend")
+                if r_px != a_r:
+                    changed.append("RANSAC")
+                if lvl != a_lvl:
+                    changed.append("Level")
+                if str_edge != a_str:
+                    changed.append("Straighten")
+                if sel_tup != a_sel:
+                    changed.append("Selection")
                 self.btn_apply.config(bg="#e67e22", text=f"APPLY ({len(sel_tup)} PHOTOS)")
+                if not preserve_status:
+                    summary = ", ".join(changed) if changed else "parameters"
+                    self.lbl_status.config(
+                        text=f"Pending changes ({summary}) — press Space or Apply",
+                        fg="#f39c12",
+                    )
             else:
                 self.btn_apply.config(bg="#27ae60", text="APPLIED ✓")
+                if not preserve_status:
+                    self.lbl_status.config(text=self._last_status_msg, fg="#2ecc71")
 
     def _set_busy(self, busy: bool, msg: str):
         self.is_busy = busy
+        self._last_status_msg = msg
         self.lbl_status.config(text=msg, fg="#f1c40f" if busy else "#2ecc71")
         for btn in (self.btn_apply, self.btn_save, self.btn_auto, self.btn_phone):
             btn.config(state=tk.DISABLED if busy else tk.NORMAL)
@@ -589,7 +659,7 @@ class PanoramaStudioApp:
             self.progress.start(12)
         else:
             self.progress.stop()
-            self.update_ui_state()
+            self.update_ui_state(preserve_status=True)
 
     def _refresh_viewport(self):
         if self.current_bgr is None:
@@ -638,6 +708,8 @@ class PanoramaStudioApp:
         if self.is_busy:
             return
         sel = list(self.selected_indices)
+        lvl = self.var_level.get()
+        str_edge = self.var_straighten.get()
         self._set_busy(True, f"Optimizing geometry for {len(sel)} selected photos...")
 
         def worker():
@@ -650,8 +722,6 @@ class PanoramaStudioApp:
                 f_val = best["focal_val"]
                 u_mb = best["blend"]
                 r_px = best["ransac"]
-                lvl = self.var_level.get()
-                str_edge = self.var_straighten.get()
 
                 Hs, inlier_stats = estimate_homographies(sub_imgs, sub_matches, f_val / 100.0, s_mode, r_px, lvl)
                 layers, c_size = render_from_homographies(sub_imgs, Hs, f_val / 100.0, s_mode, max_canvas_dim=2800)
@@ -675,8 +745,10 @@ class PanoramaStudioApp:
 
                 self.root.after(0, on_done)
             except Exception as e:
-                def on_err():
-                    self.lbl_image.config(image="", text=f"Auto-Fit error:\n{e}", fg="#e74c3c")
+                err_msg = str(e)
+
+                def on_err(msg=err_msg):
+                    self.lbl_image.config(image="", text=f"Auto-Fit error:\n{msg}", fg="#e74c3c")
                     self._set_busy(False, "Optimization failed — check selected frames")
 
                 self.root.after(0, on_err)
@@ -711,8 +783,10 @@ class PanoramaStudioApp:
 
                 self.root.after(0, on_done)
             except Exception as e:
-                def on_err():
-                    self.lbl_image.config(image="", text=f"Cannot render:\n{e}", fg="#e74c3c")
+                err_msg = str(e)
+
+                def on_err(msg=err_msg):
+                    self.lbl_image.config(image="", text=f"Cannot render:\n{msg}", fg="#e74c3c")
                     self._set_busy(False, "Render failed — adjust selection or sliders")
 
                 self.root.after(0, on_err)
@@ -759,7 +833,8 @@ class PanoramaStudioApp:
                 ms = (time.perf_counter() - t0) * 1000.0
                 self.root.after(0, lambda: self._set_busy(False, f"Saved {out_path.name} ({hd_pano.shape[1]}x{hd_pano.shape[0]} in {ms:.0f}ms)"))
             except Exception as e:
-                self.root.after(0, lambda: self._set_busy(False, f"Save error: {e}"))
+                err_msg = str(e)
+                self.root.after(0, lambda msg=err_msg: self._set_busy(False, f"Save error: {msg}"))
 
         threading.Thread(target=worker, daemon=True).start()
 

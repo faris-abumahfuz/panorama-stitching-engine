@@ -390,6 +390,7 @@ def bundle_adjust_rotations(
         x0,
         bounds=(lb, ub),
         jac_sparsity=jac_sparsity,
+        x_scale="jac",
         method="trf",
         loss=loss,
         f_scale=float(f_scale),

@@ -643,6 +643,55 @@ def build_max_spanning_tree(
     return root, mst_edges, adjacency
 
 
+def _kabsch_rotation_from_matches(
+    dst_pts: np.ndarray,
+    src_pts: np.ndarray,
+    K_i: np.ndarray,
+    K_j: np.ndarray,
+) -> np.ndarray | None:
+    """Finds the globally optimal SO(3) rotation R_ij mapping camera-j rays to camera-i rays.
+
+    Solves Wahba's / Kabsch's problem: ``min_R sum_m ||r_i,m - R r_j,m||^2`` via SVD
+    of the 3x3 cross-covariance matrix ``sum r_i r_j^T``. Far more accurate than
+    blindly projecting ``K_i^-1 H_ij K_j`` when ``H_ij`` contains slight perspective
+    or focal mismatch.
+    """
+    if dst_pts is None or src_pts is None:
+        return None
+    dst = np.asarray(dst_pts, dtype=np.float64).reshape(-1, 2)
+    src = np.asarray(src_pts, dtype=np.float64).reshape(-1, 2)
+    n = min(len(dst), len(src))
+    if n < 3:
+        return None
+
+    dst = dst[:n]
+    src = src[:n]
+    valid = np.all(np.isfinite(dst), axis=1) & np.all(np.isfinite(src), axis=1)
+    dst = dst[valid]
+    src = src[valid]
+    if len(dst) < 3:
+        return None
+
+    xi = np.column_stack([dst, np.ones(len(dst), dtype=np.float64)])
+    xj = np.column_stack([src, np.ones(len(src), dtype=np.float64)])
+    ri = (np.linalg.inv(K_i) @ xi.T).T
+    rj = (np.linalg.inv(K_j) @ xj.T).T
+    ni = np.linalg.norm(ri, axis=1, keepdims=True)
+    nj = np.linalg.norm(rj, axis=1, keepdims=True)
+    ok = (ni[:, 0] > 1e-12) & (nj[:, 0] > 1e-12)
+    if np.count_nonzero(ok) < 3:
+        return None
+    ri = ri[ok] / ni[ok]
+    rj = rj[ok] / nj[ok]
+
+    U, _, Vt = np.linalg.svd(ri.T @ rj)
+    d = 1.0 if np.linalg.det(U @ Vt) >= 0.0 else -1.0
+    R = U @ np.diag([1.0, 1.0, d]) @ Vt
+    if not np.all(np.isfinite(R)):
+        return None
+    return R
+
+
 def initialize_rotations_from_mst(
     component: Sequence[int],
     edges: Sequence[MatchEdge],
@@ -653,9 +702,9 @@ def initialize_rotations_from_mst(
 
     Convention:
         ``R[k]`` maps camera-``k`` rays to world rays (``X_world = R[k] @ x_cam_k``),
-        with ``R[root] = I``. Since each edge satisfies ``x_i ~ H_ij @ x_j`` and
-        ``H_ij ~ K_i @ (R_i.T @ R_j) @ K_j^{-1}``, we recover ``R_ij = R_i.T @ R_j``
-        via ``homography_to_rotation`` and propagate:
+        with ``R[root] = I``. Uses Kabsch/Wahba SVD directly on inlier unit rays
+        (falling back to ``homography_to_rotation`` if fewer than 3 valid matches)
+        to obtain ``R_ij = R_i.T @ R_j`` and propagates:
 
             R[j] = R[i] @ R_ij
             R[i] = R[j] @ R_ij.T
@@ -679,7 +728,9 @@ def initialize_rotations_from_mst(
                 continue
             K_i = _build_intrinsics(focal_val, shapes[edge.i])
             K_j = _build_intrinsics(focal_val, shapes[edge.j])
-            R_ij = homography_to_rotation(edge.H, K_i, K_j)
+            R_ij = _kabsch_rotation_from_matches(edge.dst_pts, edge.src_pts, K_i, K_j)
+            if R_ij is None:
+                R_ij = homography_to_rotation(edge.H, K_i, K_j)
 
             if u == edge.i and v == edge.j:
                 R_v = R_u @ R_ij

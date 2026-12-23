@@ -606,11 +606,21 @@ def compute_global_gains(
         A = np.zeros((n_imgs, n_imgs), dtype=np.float64)
         b_vec = np.zeros(n_imgs, dtype=np.float64)
 
-        # Gentle per-image anchor prior around g_i = 1.0 removes global scale ambiguity
-        # without biasing well-supported relative exposure ratios.
+        # Brown & Lowe (2007, Eq. 11) per-pair weighted prior pulls gains toward 1.0
+        # proportional to overlap count N_ij, matching the N_ij-weighted data term so
+        # the global gain vector never collapses toward zero.
+        for (i, j), cnt in active_pairs:
+            p = float(cnt) * inv_sg2
+            A[i, i] += p
+            b_vec[i] += p
+            A[j, j] += p
+            b_vec[j] += p
+
+        # Tiny safety ridge in case an image has zero active pairs
         for i in range(n_imgs):
-            A[i, i] += inv_sg2
-            b_vec[i] += inv_sg2
+            if A[i, i] == 0.0:
+                A[i, i] += inv_sg2
+                b_vec[i] += inv_sg2
 
         for (i, j), cnt in active_pairs:
             mean_i = pair_sum_i[(i, j)][c] / float(cnt)
